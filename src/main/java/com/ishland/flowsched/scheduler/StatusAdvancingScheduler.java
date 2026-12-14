@@ -384,6 +384,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
     private void rerequestDependencies(ItemHolder<K, V, Ctx, UserData> holder, ItemStatus<K, V, Ctx> status) { // sync externally
         final KeyStatusPair<K, V, Ctx>[] curDep = holder.getDependencies(status);
         final KeyStatusPair<K, V, Ctx>[] newDep = status.getDependencies(holder);
+        if (curDep == newDep || (curDep.length == 0 && newDep.length == 0)) return;
         final KeyStatusPair<K, V, Ctx>[] toAdd = status.getDependenciesToAdd(holder);
         final KeyStatusPair<K, V, Ctx>[] toRemove = status.getDependenciesToRemove(holder);
         holder.setDependencies(status, null);

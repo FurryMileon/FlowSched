@@ -375,8 +375,9 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 return;
             }
             for (int i = Math.max(currentStatus.ordinal(), targetStatus.ordinal()) + 1; i < this.futures.length; i ++) {
-                if (futuresToFire == null) futuresToFire = new ArrayList<>();
                 CompletableFuture<Void> oldFuture = this.futures[i];
+                if (oldFuture == UNLOADED_FUTURE) continue;
+                if (futuresToFire == null) futuresToFire = new ArrayList<>();
                 futuresToFire.add(oldFuture);
                 this.futures[i] = UNLOADED_FUTURE;
             }
@@ -553,6 +554,8 @@ public class ItemHolder<K, V, Ctx, UserData> {
     public void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, ?> scheduler) {
         synchronized (this.dependencyRefCnts) {
             if (!dependencyDirty) return;
+            // Removal only compares type and source. No callback or consumption belongs to this lookup key.
+            ItemTicket removal = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, this.getKey(), null);
             for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, byte[]>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
                 Object2ReferenceMap.Entry<K, byte[]> entry = iterator.next();
                 final K key = entry.getKey();
@@ -560,7 +563,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 boolean isEmpty = true;
                 for (int ordinal = 0, refCntLength = refCnt.length; ordinal < refCntLength; ordinal++) {
                     if (refCnt[ordinal] == 0) {
-                        scheduler.removeTicket(key, ItemTicket.TicketType.DEPENDENCY, this.getKey(), this.unloadedStatus.getAllStatuses()[ordinal]);
+                        scheduler.removeTicket0(key, this.unloadedStatus.getAllStatuses()[ordinal], removal);
                         refCnt[ordinal] = -1;
                     }
                     if (refCnt[ordinal] != -1) isEmpty = false;
