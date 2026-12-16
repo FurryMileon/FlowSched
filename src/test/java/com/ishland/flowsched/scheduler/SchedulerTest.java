@@ -4,6 +4,7 @@ import com.ishland.flowsched.scheduler.support.TestContext;
 import com.ishland.flowsched.scheduler.support.TestItem;
 import com.ishland.flowsched.scheduler.support.TestSchedulerImpl;
 import com.ishland.flowsched.scheduler.support.TestStatus;
+import io.reactivex.rxjava3.core.Completable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -11,9 +12,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 
@@ -97,4 +102,108 @@ public class SchedulerTest {
 //        scheduler.shutdown();
     }
 
+    @Test
+    public void testCancelledWaiterCanReissueTicket() {
+        final QueuedScheduler scheduler = new QueuedScheduler();
+        final int key = 1;
+        final var holder = scheduler.addTicket(key, WaiterStatus.BASE, null);
+        final var retained = holder.getFutureForStatus(WaiterStatus.BASE);
+        Assertions.assertFalse(retained.isDone());
+
+        final List<String> callbacks = new ArrayList<>();
+        scheduler.addTicket(key, WaiterStatus.READY, () -> callbacks.add("cancelled"));
+        final var full = holder.getFutureForStatus(WaiterStatus.FULL);
+        final var ready = holder.getFutureForStatus(WaiterStatus.READY);
+        Assertions.assertFalse(full.isDone());
+        Assertions.assertFalse(ready.isDone());
+
+        final var reissued = full.exceptionallyCompose(failure -> {
+            scheduler.addTicket(key, WaiterStatus.READY, () -> callbacks.add("reissued"));
+            final var replacement = holder.getFutureForStatus(WaiterStatus.READY);
+            Assertions.assertFalse(replacement.isDone(), "Reissued status has not been reached yet");
+            return replacement;
+        });
+
+        scheduler.removeTicket(key, WaiterStatus.READY);
+        scheduler.drain();
+
+        for (var cancelled : List.of(full, ready)) {
+            final var failure = Assertions.assertThrows(CompletionException.class, () -> cancelled.getNow(null));
+            Assertions.assertSame(ItemHolder.UNLOADED_EXCEPTION, failure.getCause());
+        }
+        Assertions.assertTrue(retained.isDone(), "Retained waiter did not complete");
+        retained.join();
+        Assertions.assertTrue(reissued.isDone(), "Reissued waiter did not complete");
+        reissued.join();
+        Assertions.assertEquals(List.of("reissued"), callbacks);
+
+        scheduler.removeTicket(key, WaiterStatus.READY);
+        scheduler.removeTicket(key, WaiterStatus.BASE);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    private static final class QueuedScheduler extends StatusAdvancingScheduler<Integer, Void, Integer, Void> {
+        private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+
+        @Override
+        protected Executor getBackgroundExecutor() {
+            return tasks::addLast;
+        }
+
+        @Override
+        protected WaiterStatus getUnloadedStatus() {
+            return WaiterStatus.OFF;
+        }
+
+        @Override
+        protected Integer makeContext(ItemHolder<Integer, Void, Integer, Void> holder, ItemStatus<Integer, Void, Integer> status,
+                                      KeyStatusPair<Integer, Void, Integer>[] dependencies, boolean isUpgrade) {
+            return holder.getKey();
+        }
+
+        private void drain() {
+            for (int i = 0; !tasks.isEmpty(); i++) {
+                Assertions.assertTrue(i < 64, "Scheduler did not settle");
+                tasks.removeFirst().run();
+            }
+        }
+    }
+
+    private enum WaiterStatus implements ItemStatus<Integer, Void, Integer> {
+        OFF, BASE, FULL, READY;
+
+        private static final WaiterStatus[] ALL = values();
+
+        @Override
+        public WaiterStatus[] getAllStatuses() {
+            return ALL;
+        }
+
+        @Override
+        public Completable upgradeToThis(Integer context, Cancellable cancellable) {
+            return Completable.complete();
+        }
+
+        @Override
+        public Completable postUpgradeToThis(Integer context) {
+            return Completable.complete();
+        }
+
+        @Override
+        public Completable preDowngradeFromThis(Integer context, Cancellable cancellable) {
+            return Completable.complete();
+        }
+
+        @Override
+        public Completable downgradeFromThis(Integer context, Cancellable cancellable) {
+            return Completable.complete();
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public KeyStatusPair<Integer, Void, Integer>[] getDependencies(ItemHolder<Integer, Void, Integer, ?> holder) {
+            return EMPTY_DEPENDENCIES;
+        }
+    }
 }

@@ -103,7 +103,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private void createFutures() {
         final ItemStatus<K, V, Ctx> targetStatus = this.getTargetStatus();
         for (int i = this.unloadedStatus.ordinal() + 1; i <= targetStatus.ordinal(); i++) {
-            this.futures[i] = this.futures[i] == UNLOADED_FUTURE ? new CompletableFuture<>() : this.futures[i];
+            if (this.futures[i] == UNLOADED_FUTURE) this.futures[i] = new CompletableFuture<>();
         }
     }
 
@@ -318,7 +318,9 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 final ItemStatus<K, V, Ctx> targetStatus = this.getTargetStatus();
                 for (int i = prevStatus.ordinal(); i < this.futures.length; i ++) {
                     if (i > targetStatus.ordinal()) {
-                        this.futures[i].completeExceptionally(UNLOADED_EXCEPTION);
+                        final CompletableFuture<Void> future = this.futures[i];
+                        if (future == UNLOADED_FUTURE) continue;
+                        future.completeExceptionally(UNLOADED_EXCEPTION);
                         this.futures[i] = UNLOADED_FUTURE;
                     } else {
                         this.futures[i] = this.futures[i].isDone() ? new CompletableFuture<>() : this.futures[i];
@@ -374,9 +376,11 @@ public class ItemHolder<K, V, Ctx, UserData> {
             if (targetStatus.getNext() == null) {
                 return;
             }
+            // Detach all obsolete generations before completing any: a waiter can reenter this holder.
             for (int i = Math.max(currentStatus.ordinal(), targetStatus.ordinal()) + 1; i < this.futures.length; i ++) {
+                final CompletableFuture<Void> oldFuture = this.futures[i];
+                if (oldFuture == UNLOADED_FUTURE) continue;
                 if (futuresToFire == null) futuresToFire = new ArrayList<>();
-                CompletableFuture<Void> oldFuture = this.futures[i];
                 futuresToFire.add(oldFuture);
                 this.futures[i] = UNLOADED_FUTURE;
             }
@@ -401,12 +405,14 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     void validateAllFutures() {
         synchronized (this) {
+            final int current = this.getStatus().ordinal();
+            final int target = this.getTargetStatus().ordinal();
             for (int i = this.unloadedStatus.ordinal() + 1; i < this.futures.length; i++) {
                 CompletableFuture<Void> future = this.futures[i];
-                if (i <= this.getStatus().ordinal()) {
+                if (i <= current) {
                     Assertions.assertTrue(future.isDone(), "Future for loaded status must be completed");
                 }
-                if (i <= this.getTargetStatus().ordinal()) {
+                if (i <= target) {
                     Assertions.assertTrue(future != UNLOADED_FUTURE, "Future for requested status cannot be UNLOADED_FUTURE");
                 } else {
                     Assertions.assertTrue(future == UNLOADED_FUTURE, "Future for non-requested status must be UNLOADED_FUTURE");
