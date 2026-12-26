@@ -148,7 +148,10 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                     }
                     return;
                 }
-                holder.scheduleFlushDependencyCache(this);
+                // Every dependency release is followed by another tick, so a clean cache can be left alone.
+                if (holder.isDependencyDirty()) {
+                    holder.scheduleFlushDependencyCache(this);
+                }
                 return;
             }
             if (current.ordinal() < nextStatus.ordinal() && (holder.getFlags() & ItemHolder.FLAG_BROKEN) != 0) {
@@ -558,8 +561,9 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                     holder.busyRefCounter().incrementRefCount();
                 }
                 try {
-                    holder.addTicket(targetStatus, ticket);
-                    holder.consolidateMarkDirty(this);
+                    if (holder.addTicket(targetStatus, ticket)) {
+                        holder.consolidateMarkDirty(this);
+                    }
                 } finally {
                     holder.busyRefCounter().decrementRefCount();
                 }
@@ -592,9 +596,10 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
         if (holder == null) {
             throw new IllegalStateException("No such item");
         }
-        holder.removeTicket(targetStatus, ticket);
-        // holder may have been removed at this point, only mark it dirty if it still exists
-        holder.tryMarkDirty(this);
+        if (holder.removeTicket(targetStatus, ticket)) {
+            // holder may have been removed at this point, only mark it dirty if it still exists
+            holder.tryMarkDirty(this);
+        }
     }
 
     public void swapTicket(K key, ItemStatus<K, V, Ctx> origStatus, ItemTicket orig, ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {

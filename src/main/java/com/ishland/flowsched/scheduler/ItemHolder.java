@@ -103,7 +103,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private void createFutures() {
         final ItemStatus<K, V, Ctx> targetStatus = this.getTargetStatus();
         for (int i = this.unloadedStatus.ordinal() + 1; i <= targetStatus.ordinal(); i++) {
-            this.futures[i] = this.futures[i] == UNLOADED_FUTURE ? new CompletableFuture<>() : this.futures[i];
+            if (this.futures[i] == UNLOADED_FUTURE) this.futures[i] = new CompletableFuture<>();
         }
     }
 
@@ -133,16 +133,22 @@ public class ItemHolder<K, V, Ctx, UserData> {
         return pair != null ? pair.right() : null;
     }
 
-    public void addTicket(ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
+    /**
+     * @return whether the target status changed, and the holder therefore needs a tick
+     */
+    public boolean addTicket(ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
         assertOpen();
         Objects.requireNonNull(ticket);
         boolean needConsumption;
+        final boolean targetChanged;
         synchronized (this) {
             final boolean add = this.tickets.checkAdd(targetStatus, ticket);
             if (!add) {
                 throw new IllegalStateException("Ticket already exists");
             }
+            final var previousTarget = this.getTargetStatus();
             this.tickets.addUnchecked(targetStatus);
+            targetChanged = this.getTargetStatus() != previousTarget;
             createFutures();
             final var current = this.getStatus();
             final var projected = this.changingStatusTo();
@@ -153,16 +159,22 @@ public class ItemHolder<K, V, Ctx, UserData> {
             ticket.consumeCallback();
         }
         this.validateRequestedFutures(targetStatus);
+        return targetChanged;
     }
 
-    public void removeTicket(ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
+    /**
+     * @return whether the target status changed, and the holder therefore needs a tick
+     */
+    public boolean removeTicket(ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
         assertOpen();
         synchronized (this) {
             final boolean remove = this.tickets.checkRemove(targetStatus, ticket);
             if (!remove) {
                 throw new IllegalStateException("Ticket does not exist");
             }
+            final var previousTarget = this.getTargetStatus();
             this.tickets.removeUnchecked(targetStatus);
+            return this.getTargetStatus() != previousTarget;
         }
     }
 
@@ -318,7 +330,9 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 final ItemStatus<K, V, Ctx> targetStatus = this.getTargetStatus();
                 for (int i = prevStatus.ordinal(); i < this.futures.length; i ++) {
                     if (i > targetStatus.ordinal()) {
-                        this.futures[i].completeExceptionally(UNLOADED_EXCEPTION);
+                        final CompletableFuture<Void> future = this.futures[i];
+                        if (future == UNLOADED_FUTURE) continue;
+                        future.completeExceptionally(UNLOADED_EXCEPTION);
                         this.futures[i] = UNLOADED_FUTURE;
                     } else {
                         this.futures[i] = this.futures[i].isDone() ? new CompletableFuture<>() : this.futures[i];
@@ -374,9 +388,11 @@ public class ItemHolder<K, V, Ctx, UserData> {
             if (targetStatus.getNext() == null) {
                 return;
             }
+            // Detach all obsolete generations before completing any: a waiter can reenter this holder.
             for (int i = Math.max(currentStatus.ordinal(), targetStatus.ordinal()) + 1; i < this.futures.length; i ++) {
+                final CompletableFuture<Void> oldFuture = this.futures[i];
+                if (oldFuture == UNLOADED_FUTURE) continue;
                 if (futuresToFire == null) futuresToFire = new ArrayList<>();
-                CompletableFuture<Void> oldFuture = this.futures[i];
                 futuresToFire.add(oldFuture);
                 this.futures[i] = UNLOADED_FUTURE;
             }
@@ -401,12 +417,14 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     void validateAllFutures() {
         synchronized (this) {
+            final int current = this.getStatus().ordinal();
+            final int target = this.getTargetStatus().ordinal();
             for (int i = this.unloadedStatus.ordinal() + 1; i < this.futures.length; i++) {
                 CompletableFuture<Void> future = this.futures[i];
-                if (i <= this.getStatus().ordinal()) {
+                if (i <= current) {
                     Assertions.assertTrue(future.isDone(), "Future for loaded status must be completed");
                 }
-                if (i <= this.getTargetStatus().ordinal()) {
+                if (i <= target) {
                     Assertions.assertTrue(future != UNLOADED_FUTURE, "Future for requested status cannot be UNLOADED_FUTURE");
                 } else {
                     Assertions.assertTrue(future == UNLOADED_FUTURE, "Future for non-requested status must be UNLOADED_FUTURE");
@@ -553,6 +571,8 @@ public class ItemHolder<K, V, Ctx, UserData> {
     public void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, ?> scheduler) {
         synchronized (this.dependencyRefCnts) {
             if (!dependencyDirty) return;
+            // Removal only compares this against the stored tickets, so one instance serves the whole flush.
+            final ItemTicket ticket = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, this.getKey(), null);
             for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, byte[]>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
                 Object2ReferenceMap.Entry<K, byte[]> entry = iterator.next();
                 final K key = entry.getKey();
@@ -560,7 +580,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 boolean isEmpty = true;
                 for (int ordinal = 0, refCntLength = refCnt.length; ordinal < refCntLength; ordinal++) {
                     if (refCnt[ordinal] == 0) {
-                        scheduler.removeTicket(key, ItemTicket.TicketType.DEPENDENCY, this.getKey(), this.unloadedStatus.getAllStatuses()[ordinal]);
+                        scheduler.removeTicket0(key, this.unloadedStatus.getAllStatuses()[ordinal], ticket);
                         refCnt[ordinal] = -1;
                     }
                     if (refCnt[ordinal] != -1) isEmpty = false;
