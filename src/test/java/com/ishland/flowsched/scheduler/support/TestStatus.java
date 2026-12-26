@@ -69,9 +69,14 @@ public enum TestStatus implements ItemStatus<Long, TestItem, TestContext>, Compa
     public KeyStatusPair<Long, TestItem, TestContext>[] getDependencies(ItemHolder<Long, TestItem, TestContext, ?> holder) {
         final ItemStatus<Long, TestItem, TestContext> prev = this.getPrev();
         if (prev == null || prev == STATE_0) return new KeyStatusPair[0];
+        // Even keys drop their dependencies once a status is reached, odd keys keep them until the downgrade.
+        if ((holder.getKey() & 1) == 0 && holder.getStatus().ordinal() >= this.ordinal()) return new KeyStatusPair[0];
+        // Even statuses ask for less than an earlier one did, so their dependency is covered by a ticket already held.
+        final ItemStatus<Long, TestItem, TestContext> wanted =
+                (this.ordinal() & 1) == 0 ? All_STATUSES[Math.max(1, this.ordinal() - 3)] : prev;
         List<KeyStatusPair<Long, TestItem, TestContext>> deps = new ArrayList<>();
         for (long i = 0; i < holder.getKey(); i ++) {
-            deps.add(new KeyStatusPair<>(i, prev));
+            deps.add(new KeyStatusPair<>(i, wanted));
         }
 //        System.out.println(String.format("Dependencies of %d at %s: %s", holder.getKey(), status, deps));
         return deps.toArray(KeyStatusPair[]::new);

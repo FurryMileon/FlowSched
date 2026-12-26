@@ -40,7 +40,11 @@ public class ItemTicket {
     }
 
     public void consumeCallback() {
-        int counter = CONSUMPTION_UPDATER.decrementAndGet(this);
+        consumeCallbacks(1);
+    }
+
+    void consumeCallbacks(int count) {
+        int counter = CONSUMPTION_UPDATER.addAndGet(this, -count);
         Assertions.assertTrue(counter >= 0, "Counter underflow");
         if (counter == 0) {
             Runnable callback = CALLBACK_UPDATER.getAndSet(this, null);

@@ -155,6 +155,10 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                 return;
             }
             if (current.ordinal() < nextStatus.ordinal() && (holder.getFlags() & ItemHolder.FLAG_BROKEN) != 0) {
+                // The failed upgrade released its dependencies, and nothing else will happen to this item.
+                if (holder.isDependencyDirty()) {
+                    holder.scheduleFlushDependencyCache(this);
+                }
                 return;
             }
             cancellable = new Cancellable();
@@ -225,7 +229,6 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                             if (cancellable.isCancelled() && actual instanceof CancellationException) {
                                 if (hasDowngraded.getPlain()) {
                                     holder.setStatus(current, true);
-                                    holder.finishAction();
                                 } else {
                                     // When downgrade is triggered, no ticket is added to this status
                                     // And therefore it is safe to fire all tickets here to catch up
@@ -385,20 +388,38 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
     }
 
     private void rerequestDependencies(ItemHolder<K, V, Ctx, UserData> holder, ItemStatus<K, V, Ctx> status) { // sync externally
-        final KeyStatusPair<K, V, Ctx>[] curDep = holder.getDependencies(status);
         final KeyStatusPair<K, V, Ctx>[] newDep = status.getDependencies(holder);
+        if (newDep.length == 0) { // everything goes, no need to work out the difference
+            releaseDependencies(holder, status);
+            holder.setDependencies(status, newDep);
+            return;
+        }
         final KeyStatusPair<K, V, Ctx>[] toAdd = status.getDependenciesToAdd(holder);
         final KeyStatusPair<K, V, Ctx>[] toRemove = status.getDependenciesToRemove(holder);
+        // Add first: should that fail, the old set is still the requested one and is released as a whole.
+        if (toAdd.length > 0) {
+            addAllOrNone(holder, toAdd);
+        }
+        holder.forgetDependencyEntries(status);
         holder.setDependencies(status, null);
         holder.setDependencies(status, newDep);
-        if (toAdd.length > 0) {
-            ItemTicket ticket = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, holder.getKey(), null, toAdd.length);
-            for (KeyStatusPair<K, V, Ctx> pair : toAdd) {
-                holder.addDependencyTicket(this, pair.key(), pair.status(), ticket);
-            }
-        }
         for (KeyStatusPair<K, V, Ctx> pair : toRemove) {
             holder.removeDependencyTicket(pair.key(), pair.status());
+        }
+    }
+
+    private void addAllOrNone(ItemHolder<K, V, Ctx, UserData> holder, KeyStatusPair<K, V, Ctx>[] dependencies) {
+        final ItemTicket ticket = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, holder.getKey(), null, dependencies.length);
+        int added = 0;
+        try {
+            for (; added < dependencies.length; added++) {
+                holder.addDependencyTicket(this, dependencies[added].key(), dependencies[added].status(), ticket);
+            }
+        } catch (Throwable t) {
+            while (--added >= 0) {
+                holder.removeDependencyTicket(dependencies[added].key(), dependencies[added].status());
+            }
+            throw t;
         }
     }
 
@@ -424,7 +445,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
         }
     }
 
-    private ItemHolder<K, V, Ctx, UserData> getOrCreateHolder(K key) {
+    ItemHolder<K, V, Ctx, UserData> getOrCreateHolder(K key) {
         long stamp = this.itemsLock.tryOptimisticRead();
         ItemHolder<K, V, Ctx, UserData> holder;
         boolean tryReadAgain = true;
@@ -443,30 +464,20 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
             }
         }
 
-        long writeStamp;
         if (tryReadAgain) {
             stamp = this.itemsLock.readLock();
             try {
                 holder = this.items.get(key);
-            } catch (Throwable t) {
-                t.printStackTrace();
+            } finally {
                 this.itemsLock.unlockRead(stamp);
-                throw t;
             }
             if (holder != null) {
-                this.itemsLock.unlockRead(stamp);
                 return holder;
             }
-            holder = createHolder0(key); // move creation out of write lock region
-            writeStamp = this.itemsLock.tryConvertToWriteLock(stamp);
-            if (writeStamp == 0L) {
-                this.itemsLock.unlockRead(stamp);
-                writeStamp = this.itemsLock.writeLock();
-            }
-        } else {
-            holder = createHolder0(key); // move creation out of write lock region
-            writeStamp = this.itemsLock.writeLock();
         }
+        // constructed outside the lock, which also leaves nothing to release if that throws
+        holder = createHolder0(key);
+        final long writeStamp = this.itemsLock.writeLock();
         try {
             ItemHolder<K, V, Ctx, UserData> inMap = this.items.putIfAbsent(key, holder);
             if (inMap == null) { // put successfully
@@ -515,15 +526,12 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                     }
                 };
                 ItemTicket ticket = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, holder.getKey(), callback, dependencies.length);
-                for (KeyStatusPair<K, V, Ctx> dependency : dependencies) {
-                    Assertions.assertTrue(!dependency.key().equals(holder.getKey()));
-                    holder.addDependencyTicket(this, dependency.key(), dependency.status(), ticket);
-                }
+                holder.addDependencyTickets(this, nextStatus, dependencies, ticket);
             } catch (Throwable t) {
                 t.printStackTrace();
                 if (finished.compareAndSet(false, true)) {
-                    releaseDependencies(holder, nextStatus);
-                    holder.scheduleFlushDependencyCache(this); // avoid dep cache poison due to partial upgrades when cancelled
+                    // The upgrade's error handler releases what was added. The flush is queued behind it.
+                    holder.scheduleFlushDependencyCache(this);
                     emitter.onError(t);
                 }
             }
@@ -648,10 +656,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
     }
 
     private void releaseDependencies(ItemHolder<K, V, Ctx, UserData> holder, ItemStatus<K, V, Ctx> status) {
-        final KeyStatusPair<K, V, Ctx>[] dependencies = holder.getDependencies(status);
-        for (KeyStatusPair<K, V, Ctx> dependency : dependencies) {
-            holder.removeDependencyTicket(dependency.key(), dependency.status());
-        }
+        holder.removeDependencyTickets(status, holder.getDependencies(status));
         holder.setDependencies(status, null);
     }
 

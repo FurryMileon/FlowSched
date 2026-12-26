@@ -5,6 +5,7 @@ import com.ishland.flowsched.util.Assertions;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.Pair;
 import it.unimi.dsi.fastutil.objects.Object2ReferenceFunction;
 import it.unimi.dsi.fastutil.objects.Object2ReferenceLinkedOpenHashMap;
@@ -14,7 +15,6 @@ import it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -59,25 +59,17 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private volatile ItemStatus<K, V, Ctx> status = null;
 //    private final List<Pair<ItemStatus<K, V, Ctx>, Long>> statusHistory = ReferenceLists.synchronize(new ReferenceArrayList<>());
     private final KeyStatusPair<K, V, Ctx>[][] requestedDependencies;
+    // Parallel to requestedDependencies where known, so releasing needs no lookup. Guarded by dependencyRefCnts.
+    private final Dependency<K, V, Ctx, UserData>[][] requestedEntries;
     private final CompletableFuture<Void>[] futures;
     private final AtomicInteger flags = new AtomicInteger(0);
     private volatile int scheduledDirty = 0; // meant to be used as a boolean
     private final OneTaskAtATimeExecutor criticalSectionExecutor;
     private final Scheduler criticalSectionScheduler;
-    private final Object2ReferenceLinkedOpenHashMap<K, byte[]> dependencyRefCnts = new Object2ReferenceLinkedOpenHashMap<>() {
-        @Override
-        protected void rehash(int newN) {
-            if (n < newN) {
-                super.rehash(newN);
-            }
-        }
-    };
+    private final DependencyMap<K, Dependency<K, V, Ctx, UserData>> dependencyRefCnts = new DependencyMap<>();
     private boolean dependencyDirty = false;
-    private final Object2ReferenceFunction<K, byte[]> depRefCntCreate = k -> {
-        byte[] refCnt = new byte[this.status.getAllStatuses().length];
-        Arrays.fill(refCnt, (byte) -1);
-        return refCnt;
-    };
+    private final Object2ReferenceFunction<K, Dependency<K, V, Ctx, UserData>> dependencyCreate =
+            k -> new Dependency<>(this.status.getAllStatuses().length);
 
     ItemHolder(ItemStatus<K, V, Ctx> initialStatus, K key, ObjectFactory objectFactory, Executor backgroundExecutor) {
         this.unloadedStatus = Objects.requireNonNull(initialStatus);
@@ -86,8 +78,10 @@ public class ItemHolder<K, V, Ctx, UserData> {
         this.tickets = new TicketSet<>(this.unloadedStatus, objectFactory);
 
         ItemStatus<K, V, Ctx>[] allStatuses = initialStatus.getAllStatuses();
+        Assertions.assertTrue(allStatuses.length <= Long.SIZE, "Too many statuses");
         this.futures = new CompletableFuture[allStatuses.length];
         this.requestedDependencies = new KeyStatusPair[allStatuses.length][];
+        this.requestedEntries = new Dependency[allStatuses.length][];
         for (int i = 0, allStatusesLength = allStatuses.length; i < allStatusesLength; i++) {
             this.futures[i] = UNLOADED_FUTURE;
             this.requestedDependencies[i] = null;
@@ -163,6 +157,65 @@ public class ItemHolder<K, V, Ctx, UserData> {
     }
 
     /**
+     * Counts a dependency ticket on this item. A ticket that has to wait for the status is kept and consumed once it
+     * is reached; otherwise consuming it is left to the caller. A null ticket has nobody to notify.
+     */
+    private Dependent addDependent(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
+        final boolean reached;
+        final boolean targetChanged;
+        synchronized (this) {
+            if (!isOpen()) return Dependent.RELEASED;
+            final var previousTarget = this.tickets.getTargetStatus();
+            this.tickets.addUnchecked(targetStatus);
+            targetChanged = this.tickets.getTargetStatus() != previousTarget;
+            if (targetChanged) createFutures();
+            reached = hasReached(targetStatus);
+            if (!reached && ticket != null) this.tickets.awaitStatus(targetStatus, ticket);
+        }
+
+        if (targetChanged) {
+            this.markDirty(scheduler);
+        }
+        return reached ? Dependent.REACHED : Dependent.WAITING;
+    }
+
+    private enum Dependent {
+        RELEASED, REACHED, WAITING
+    }
+
+    void removeDependent(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, ItemStatus<K, V, Ctx> targetStatus, K dependent) {
+        assertOpen();
+        final boolean targetChanged;
+        synchronized (this) {
+            this.tickets.stopWaiting(targetStatus, dependent);
+            final var previousTarget = this.tickets.getTargetStatus();
+            this.tickets.removeUnchecked(targetStatus);
+            targetChanged = this.tickets.getTargetStatus() != previousTarget;
+        }
+        if (targetChanged) {
+            this.tryMarkDirty(scheduler);
+        }
+    }
+
+    /**
+     * Keeps the ticket until {@code target} is reached, for an owner that already has a dependency ticket on it.
+     *
+     * @return false if the caller has to consume the ticket: the status is reached, or the ticket waits for it already
+     */
+    private synchronized boolean awaitDependency(ItemStatus<K, V, Ctx> target, ItemTicket ticket) {
+        return !hasReached(target) && this.tickets.replaceWaiting(target, ticket);
+    }
+
+    /**
+     * Whether this item is at least at {@code target} and not on its way below it.
+     */
+    private synchronized boolean hasReached(ItemStatus<K, V, Ctx> target) {
+        final var current = this.getStatus();
+        final var projected = this.changingStatusTo();
+        return target.ordinal() <= (projected == null ? current.ordinal() : Math.min(current.ordinal(), projected.ordinal()));
+    }
+
+    /**
      * @return whether the target status changed, and the holder therefore needs a tick
      */
     public boolean removeTicket(ItemStatus<K, V, Ctx> targetStatus, ItemTicket ticket) {
@@ -195,7 +248,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
             this.tickets.addUnchecked(targetStatus);
             this.tickets.removeUnchecked(origStatus);
             createFutures();
-            needConsumption = targetStatus.ordinal() <= this.getStatus().ordinal();
+            needConsumption = hasReached(targetStatus);
         }
 
         if (needConsumption) {
@@ -311,6 +364,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
         assertOpen();
         ItemTicket[] ticketsToFire = null;
         CompletableFuture<Void> futureToFire = null;
+        ArrayList<CompletableFuture<Void>> obsoleteFutures = null;
         synchronized (this) {
             final ItemStatus<K, V, Ctx> prevStatus = this.getStatus();
             Assertions.assertTrue(status != prevStatus, "duplicate setStatus call");
@@ -328,20 +382,16 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 // reinit higher futures because downgraded, and deinit futures higher than target status
                 // already protected by statusMutex
                 final ItemStatus<K, V, Ctx> targetStatus = this.getTargetStatus();
-                for (int i = prevStatus.ordinal(); i < this.futures.length; i ++) {
-                    if (i > targetStatus.ordinal()) {
-                        final CompletableFuture<Void> future = this.futures[i];
-                        if (future == UNLOADED_FUTURE) continue;
-                        future.completeExceptionally(UNLOADED_EXCEPTION);
-                        this.futures[i] = UNLOADED_FUTURE;
-                    } else {
-                        this.futures[i] = this.futures[i].isDone() ? new CompletableFuture<>() : this.futures[i];
-                    }
+                for (int i = prevStatus.ordinal(); i <= targetStatus.ordinal(); i ++) {
+                    this.futures[i] = this.futures[i].isDone() ? new CompletableFuture<>() : this.futures[i];
                 }
+                obsoleteFutures = detachFutures(Math.max(prevStatus.ordinal(), targetStatus.ordinal() + 1));
             } else if (compare > 0) { // status upgrade
                 Assertions.assertTrue(prevStatus.getNext() == status, "Invalid status upgrade");
 
                 this.status = status;
+                // Undoing a downgrade: tickets added from here on must see it as over, or nothing fires them.
+                if (isCancellation) finishAction();
 
                 // already protected by statusMutex
                 final CompletableFuture<Void> future = this.futures[status.ordinal()];
@@ -351,7 +401,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
                     Assertions.assertTrue(!future.isDone());
                 }
                 futureToFire = future;
-                ticketsToFire = this.tickets.getTicketsForStatusArrayCopy(status);
+                ticketsToFire = this.tickets.takeTicketsToFire(status);
             }
         }
         if (ticketsToFire != null) {
@@ -362,6 +412,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
         if (futureToFire != null) {
             futureToFire.complete(null);
         }
+        failFutures(obsoleteFutures);
         return true;
     }
 
@@ -369,7 +420,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
         ItemTicket[] ticketsToFire;
         synchronized (this) {
             this.finishAction();
-            ticketsToFire = this.tickets.getTicketsForStatusArrayCopy(status);
+            ticketsToFire = this.tickets.takeTicketsToFire(status);
         }
         if (ticketsToFire != null) {
             for (ItemTicket ticket : ticketsToFire) {
@@ -379,7 +430,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     }
 
     void flushUnloadedStatus(ItemStatus<K, V, Ctx> currentStatus) {
-        ArrayList<CompletableFuture<Void>> futuresToFire = null;
+        ArrayList<CompletableFuture<Void>> futuresToFire;
         if (currentStatus.getNext() == null) {
             return;
         }
@@ -388,20 +439,31 @@ public class ItemHolder<K, V, Ctx, UserData> {
             if (targetStatus.getNext() == null) {
                 return;
             }
-            // Detach all obsolete generations before completing any: a waiter can reenter this holder.
-            for (int i = Math.max(currentStatus.ordinal(), targetStatus.ordinal()) + 1; i < this.futures.length; i ++) {
-                final CompletableFuture<Void> oldFuture = this.futures[i];
-                if (oldFuture == UNLOADED_FUTURE) continue;
-                if (futuresToFire == null) futuresToFire = new ArrayList<>();
-                futuresToFire.add(oldFuture);
-                this.futures[i] = UNLOADED_FUTURE;
-            }
+            futuresToFire = detachFutures(Math.max(currentStatus.ordinal(), targetStatus.ordinal()) + 1);
         }
-        if (futuresToFire != null) {
-            for (int i = 0, finalFuturesToFireSize = futuresToFire.size(); i < finalFuturesToFireSize; i++) {
-                CompletableFuture<Void> future = futuresToFire.get(i);
-                future.completeExceptionally(UNLOADED_EXCEPTION);
-            }
+        failFutures(futuresToFire);
+    }
+
+    /*
+     * All obsolete generations are detached before any is completed, as a waiter can reenter this holder.
+     * Call under the monitor, and failFutures outside it.
+     */
+    private ArrayList<CompletableFuture<Void>> detachFutures(int from) {
+        ArrayList<CompletableFuture<Void>> detached = null;
+        for (int i = from; i < this.futures.length; i ++) {
+            final CompletableFuture<Void> future = this.futures[i];
+            if (future == UNLOADED_FUTURE) continue;
+            if (detached == null) detached = new ArrayList<>();
+            detached.add(future);
+            this.futures[i] = UNLOADED_FUTURE;
+        }
+        return detached;
+    }
+
+    private static void failFutures(ArrayList<CompletableFuture<Void>> futures) {
+        if (futures == null) return;
+        for (int i = 0, size = futures.size(); i < size; i++) {
+            futures.get(i).completeExceptionally(UNLOADED_EXCEPTION);
         }
     }
 
@@ -518,30 +580,133 @@ public class ItemHolder<K, V, Ctx, UserData> {
         setFlag(FLAG_REMOVED);
     }
 
-    public void addDependencyTicket(StatusAdvancingScheduler<K, V, Ctx, ?> scheduler, K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
+    /**
+     * Adds the dependencies of an upgrade to {@code status}. The ticket is consumed once per dependency.
+     */
+    void addDependencyTickets(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, ItemStatus<K, V, Ctx> status,
+                              KeyStatusPair<K, V, Ctx>[] dependencies, ItemTicket ticket) {
         synchronized (this.dependencyRefCnts) {
-            final byte[] refCnt = this.dependencyRefCnts.computeIfAbsent(key, this.depRefCntCreate);
-            final int ordinal = status.ordinal();
-            if (refCnt[ordinal] == -1) {
-                refCnt[ordinal] = 0;
-                scheduler.addTicket0(key, status, ticket);
-            } else {
-                ticket.consumeCallback();
+            this.dependencyRefCnts.presize(dependencies.length);
+            final Dependency<K, V, Ctx, UserData>[] entries = new Dependency[dependencies.length];
+            this.requestedEntries[status.ordinal()] = entries;
+            int satisfied = 0;
+            for (int i = 0; i < dependencies.length; i++) {
+                final KeyStatusPair<K, V, Ctx> pair = dependencies[i];
+                Assertions.assertTrue(!pair.key().equals(this.key));
+                final var dependency = this.dependencyRefCnts.computeIfAbsent(pair.key(), this.dependencyCreate);
+                if (!this.addReference(scheduler, dependency, pair.key(), pair.status(), ticket)) satisfied++;
+                entries[i] = dependency;
             }
-            refCnt[ordinal] ++;
+            if (satisfied != 0) ticket.consumeCallbacks(satisfied);
         }
     }
 
-    public void removeDependencyTicket(K key, ItemStatus<K, V, Ctx> status) {
+    void addDependencyTicket(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
         synchronized (this.dependencyRefCnts) {
-            final byte[] refCnt = this.dependencyRefCnts.get(key);
-            Assertions.assertTrue(refCnt != null);
-            assert refCnt != null;
-            final byte old = refCnt[status.ordinal()]--;
-            Assertions.assertTrue(old > 0);
-            if (old == 1) {
-                dependencyDirty = true;
+            final var dependency = this.dependencyRefCnts.computeIfAbsent(key, this.dependencyCreate);
+            if (this.addReference(scheduler, dependency, key, status, ticket)) {
+                // No upgrade waits for this ticket, so the next one asking for the same still has to.
+                dependency.unawaited |= 1L << status.ordinal();
+            } else {
+                ticket.consumeCallback();
             }
+        }
+    }
+
+    /*
+     * A ticket at one status also holds the item at every lower one. So a lower status that the item has already
+     * reached is only reference counted; flushDependencyCache0 gives it a ticket if the higher one goes first.
+     *
+     * Returns false if the dependency is already satisfied, so that the caller has to consume the ticket.
+     */
+    private boolean addReference(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, Dependency<K, V, Ctx, UserData> dependency,
+                                 K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
+        final int ordinal = status.ordinal();
+        final boolean waiting;
+        if ((dependency.unawaited & 1L << ordinal) != 0) {
+            waiting = dependency.holder.awaitDependency(status, ticket);
+        } else {
+            waiting = dependency.refCnt[ordinal] == 0 && (dependency.placed & 1L << ordinal) == 0
+                    && !((dependency.placed >>> ordinal) != 0 && dependency.holder.hasReached(status))
+                    && this.placeTicket(scheduler, dependency, key, status, ticket);
+        }
+        dependency.refCnt[ordinal]++;
+        return waiting;
+    }
+
+    /**
+     * @return whether the ticket is now waiting on the dependency
+     */
+    private boolean placeTicket(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, Dependency<K, V, Ctx, UserData> dependency,
+                                K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
+        Assertions.assertTrue(status != this.unloadedStatus, "Cannot add ticket to unloaded status");
+        // A holder with one of our tickets cannot be released, any other may be until the ticket is on it.
+        ItemHolder<K, V, Ctx, UserData> target = dependency.placed != 0 ? dependency.holder : scheduler.getOrCreateHolder(key);
+        Dependent result;
+        while ((result = target.addDependent(scheduler, status, ticket)) == Dependent.RELEASED) {
+            Assertions.assertTrue(dependency.placed == 0);
+            target = scheduler.getOrCreateHolder(key);
+        }
+        dependency.holder = target;
+        dependency.placed |= 1L << status.ordinal();
+        return result == Dependent.WAITING;
+    }
+
+    void removeDependencyTicket(K key, ItemStatus<K, V, Ctx> status) {
+        synchronized (this.dependencyRefCnts) {
+            this.release(this.dependencyRefCnts.get(key), status);
+        }
+    }
+
+    /**
+     * Releases the references taken for {@code status}.
+     */
+    void removeDependencyTickets(ItemStatus<K, V, Ctx> status, KeyStatusPair<K, V, Ctx>[] dependencies) {
+        synchronized (this.dependencyRefCnts) {
+            final Dependency<K, V, Ctx, UserData>[] entries = this.requestedEntries[status.ordinal()];
+            this.requestedEntries[status.ordinal()] = null;
+            for (int i = 0; i < dependencies.length; i++) {
+                if (entries == null) {
+                    this.release(this.dependencyRefCnts.get(dependencies[i].key()), dependencies[i].status());
+                } else if (entries[i] != null) { // null if adding the dependencies failed part way
+                    this.release(entries[i], dependencies[i].status());
+                }
+            }
+        }
+    }
+
+    private void release(Dependency<K, V, Ctx, UserData> dependency, ItemStatus<K, V, Ctx> status) {
+        Assertions.assertTrue(dependency != null);
+        final byte old = dependency.refCnt[status.ordinal()]--;
+        Assertions.assertTrue(old > 0);
+        if (old == 1) {
+            this.dependencyDirty = true;
+        }
+    }
+
+    /**
+     * Call when the requested dependencies of {@code status} are about to be replaced by different ones.
+     */
+    void forgetDependencyEntries(ItemStatus<K, V, Ctx> status) {
+        synchronized (this.dependencyRefCnts) {
+            this.requestedEntries[status.ordinal()] = null;
+        }
+    }
+
+    /**
+     * The holders of the requested dependencies of {@code status}, in the same order, or null if they have to be
+     * looked up. An element is null if its dependency was not added. A holder stays open while its dependency is held.
+     */
+    @SuppressWarnings("unchecked")
+    public ItemHolder<K, V, Ctx, UserData>[] getDependencyHolders(ItemStatus<K, V, Ctx> status) {
+        synchronized (this.dependencyRefCnts) {
+            final Dependency<K, V, Ctx, UserData>[] entries = this.requestedEntries[status.ordinal()];
+            if (entries == null) return null;
+            final ItemHolder<K, V, Ctx, UserData>[] holders = new ItemHolder[entries.length];
+            for (int i = 0; i < entries.length; i++) {
+                if (entries[i] != null) holders[i] = entries[i].holder;
+            }
+            return holders;
         }
     }
 
@@ -553,40 +718,48 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     public boolean holdsDependency() {
         synchronized (this.dependencyRefCnts) {
-            for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, byte[]>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
-                final Object2ReferenceMap.Entry<K, byte[]> entry = iterator.next();
-                byte[] refCnt = entry.getValue();
-                for (byte i : refCnt) {
-                    if (i != -1) return true;
-                }
+            for (Dependency<K, V, Ctx, UserData> dependency : this.dependencyRefCnts.values()) {
+                if (dependency.placed != 0) return true;
             }
             return false;
         }
     }
 
-    public void scheduleFlushDependencyCache(StatusAdvancingScheduler<K, V, Ctx, ?> scheduler) {
+    void scheduleFlushDependencyCache(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler) {
         this.executeCriticalSectionAndBusy(() -> this.flushDependencyCache0(scheduler));
     }
 
-    public void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, ?> scheduler) {
+    private void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler) {
         synchronized (this.dependencyRefCnts) {
             if (!dependencyDirty) return;
-            // Removal only compares this against the stored tickets, so one instance serves the whole flush.
-            final ItemTicket ticket = new ItemTicket(ItemTicket.TicketType.DEPENDENCY, this.getKey(), null);
-            for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, byte[]>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
-                Object2ReferenceMap.Entry<K, byte[]> entry = iterator.next();
-                final K key = entry.getKey();
-                byte[] refCnt = entry.getValue();
-                boolean isEmpty = true;
-                for (int ordinal = 0, refCntLength = refCnt.length; ordinal < refCntLength; ordinal++) {
-                    if (refCnt[ordinal] == 0) {
-                        scheduler.removeTicket0(key, this.unloadedStatus.getAllStatuses()[ordinal], ticket);
-                        refCnt[ordinal] = -1;
-                    }
-                    if (refCnt[ordinal] != -1) isEmpty = false;
+            final ItemStatus<K, V, Ctx>[] allStatuses = this.unloadedStatus.getAllStatuses();
+            boolean held = false;
+            for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, Dependency<K, V, Ctx, UserData>>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
+                final Object2ReferenceMap.Entry<K, Dependency<K, V, Ctx, UserData>> entry = iterator.next();
+                final Dependency<K, V, Ctx, UserData> dependency = entry.getValue();
+
+                // The highest status still referenced needs its own ticket before the one above it goes.
+                int top = dependency.refCnt.length - 1;
+                while (top >= 0 && dependency.refCnt[top] == 0) top--;
+                if (top >= 0 && (dependency.placed & 1L << top) == 0) {
+                    this.placeTicket(scheduler, dependency, entry.getKey(), allStatuses[top], null);
                 }
-                if (isEmpty)
-                    iterator.remove();
+
+                for (long bits = dependency.placed; bits != 0; bits &= bits - 1) {
+                    final int ordinal = Long.numberOfTrailingZeros(bits);
+                    if (dependency.refCnt[ordinal] == 0) {
+                        dependency.placed &= ~(1L << ordinal);
+                        dependency.unawaited &= ~(1L << ordinal);
+                        dependency.holder.removeDependent(scheduler, allStatuses[ordinal], this.key);
+                    }
+                }
+                held |= dependency.placed != 0;
+            }
+            // Usually nothing is left, and clearing is much cheaper than removing one entry after another.
+            if (held) {
+                this.dependencyRefCnts.values().removeIf(dependency -> dependency.placed == 0);
+            } else {
+                this.dependencyRefCnts.clear();
             }
             dependencyDirty = false;
         }
@@ -600,12 +773,34 @@ public class ItemHolder<K, V, Ctx, UserData> {
         return (this.getFlags() & FLAG_REMOVED) == 0;
     }
 
-    private static class DependencyInfo {
-        private final int[] refCnt;
+    /**
+     * Never shrinks, since it fills up again on the next upgrade.
+     */
+    private static final class DependencyMap<K, D> extends Object2ReferenceLinkedOpenHashMap<K, D> {
+        private void presize(int expected) {
+            final int needed = HashCommon.arraySize(expected, this.f);
+            if (needed > this.n) this.rehash(needed);
+        }
 
-        private DependencyInfo(int statuses) {
-            this.refCnt = new int[statuses];
-            Arrays.fill(this.refCnt, -1);
+        @Override
+        protected void rehash(int newN) {
+            if (this.n < newN) {
+                super.rehash(newN);
+            }
+        }
+    }
+
+    /**
+     * What this holder holds on one other item. Guarded by dependencyRefCnts.
+     */
+    private static final class Dependency<K, V, Ctx, UserData> {
+        private final byte[] refCnt; // per status, the number of own upgrades that need it
+        private long placed; // bit per status ordinal: we have a ticket on the holder at that status
+        private long unawaited; // bits of placed tickets that may be pending without any upgrade waiting for them
+        private ItemHolder<K, V, Ctx, UserData> holder; // valid while placed != 0
+
+        private Dependency(int statuses) {
+            this.refCnt = new byte[statuses];
         }
     }
 }
