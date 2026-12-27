@@ -216,8 +216,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
 
                     final Ctx ctx = contextRef.getPlain();
                     Objects.requireNonNull(ctx);
-                    final Completable stage = current.downgradeFromThis(ctx, cancellable);
-                    return stage.cache();
+                    return current.downgradeFromThis(ctx, cancellable);
                 }))
                 .doOnEvent((throwable) -> {
                     try {
@@ -280,7 +279,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                     final Ctx ctx = makeContext(holder, nextStatus, dependencies, false);
                     Assertions.assertTrue(ctx != null);
                     contextRef.setPlain(ctx);
-                    return nextStatus.upgradeToThis(ctx, upgradeCancellable).cache();
+                    return nextStatus.upgradeToThis(ctx, upgradeCancellable);
                 }))
                 .onErrorResumeNext(throwable -> {
                     try {
@@ -350,7 +349,7 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                                 .defer(() -> {
                                     Ctx ctx = contextRef.getPlain();
                                     Assertions.assertTrue(ctx != null);
-                                    return nextStatus.postUpgradeToThis(ctx).cache();
+                                    return nextStatus.postUpgradeToThis(ctx);
                                 })
                                 .onErrorResumeNext(throwable -> {
                                     final ExceptionHandlingAction action = this.tryHandleTransactionException(holder, nextStatus, true, throwable);
@@ -380,9 +379,9 @@ public abstract class StatusAdvancingScheduler<K, V, Ctx, UserData> {
                                         }
                                     }
                                 })
-                )
-                .onErrorComplete()
-                .cache();
+                );
+        // subscribeOp is the sole observer and already consumes terminal errors. There is no second
+        // subscriber to replay any of the transaction's stages to.
         holder.subscribeOp(completable);
         Assertions.assertTrue(holder.isBusy() || (upgradeCancellable.isCancelled() || holder.getStatus() == nextStatus));
     }
