@@ -68,8 +68,9 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private final Scheduler criticalSectionScheduler;
     private final DependencyMap<K, Dependency<K, V, Ctx, UserData>> dependencyRefCnts = new DependencyMap<>();
     private boolean dependencyDirty = false;
+    private Dependency<K, V, Ctx, UserData>[] lastEntries;
     private final Object2ReferenceFunction<K, Dependency<K, V, Ctx, UserData>> dependencyCreate =
-            k -> new Dependency<>(this.status.getAllStatuses().length);
+            k -> new Dependency<>();
 
     ItemHolder(ItemStatus<K, V, Ctx> initialStatus, K key, ObjectFactory objectFactory, Executor backgroundExecutor) {
         this.unloadedStatus = Objects.requireNonNull(initialStatus);
@@ -589,14 +590,20 @@ public class ItemHolder<K, V, Ctx, UserData> {
             this.dependencyRefCnts.presize(dependencies.length);
             final Dependency<K, V, Ctx, UserData>[] entries = new Dependency[dependencies.length];
             this.requestedEntries[status.ordinal()] = entries;
+            // Generation steps often request the same square with different statuses. Until the next
+            // flush the old tickets still pin their holders. Match the keys, never assume a layout.
+            final var previous = this.lastEntries;
+            final boolean sameSize = previous != null && previous.length == entries.length;
             int satisfied = 0;
             for (int i = 0; i < dependencies.length; i++) {
                 final KeyStatusPair<K, V, Ctx> pair = dependencies[i];
                 Assertions.assertTrue(!pair.key().equals(this.key));
-                final var dependency = this.dependencyRefCnts.computeIfAbsent(pair.key(), this.dependencyCreate);
+                final var dependency = sameSize && pair.key().equals(previous[i].holder.key)
+                        ? previous[i] : this.dependencyRefCnts.computeIfAbsent(pair.key(), this.dependencyCreate);
                 if (!this.addReference(scheduler, dependency, pair.key(), pair.status(), ticket)) satisfied++;
                 entries[i] = dependency;
             }
+            this.lastEntries = entries;
             if (satisfied != 0) ticket.consumeCallbacks(satisfied);
         }
     }
@@ -622,15 +629,21 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private boolean addReference(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, Dependency<K, V, Ctx, UserData> dependency,
                                  K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
         final int ordinal = status.ordinal();
+        final long bit = 1L << ordinal;
         final boolean waiting;
-        if ((dependency.unawaited & 1L << ordinal) != 0) {
+        if ((dependency.unawaited & bit) != 0) {
             waiting = dependency.holder.awaitDependency(status, ticket);
         } else {
-            waiting = dependency.refCnt[ordinal] == 0 && (dependency.placed & 1L << ordinal) == 0
+            waiting = ((dependency.referenced | dependency.placed) & bit) == 0
                     && !((dependency.placed >>> ordinal) != 0 && dependency.holder.hasReached(status))
                     && this.placeTicket(scheduler, dependency, key, status, ticket);
         }
-        dependency.refCnt[ordinal]++;
+        if ((dependency.referenced & bit) == 0) {
+            dependency.referenced |= bit;
+        } else {
+            if (dependency.extra == null) dependency.extra = new int[this.unloadedStatus.getAllStatuses().length];
+            dependency.extra[ordinal]++;
+        }
         return waiting;
     }
 
@@ -677,9 +690,13 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     private void release(Dependency<K, V, Ctx, UserData> dependency, ItemStatus<K, V, Ctx> status) {
         Assertions.assertTrue(dependency != null);
-        final byte old = dependency.refCnt[status.ordinal()]--;
-        Assertions.assertTrue(old > 0);
-        if (old == 1) {
+        final int ordinal = status.ordinal();
+        final long bit = 1L << ordinal;
+        Assertions.assertTrue((dependency.referenced & bit) != 0);
+        if (dependency.extra != null && dependency.extra[ordinal] > 0) {
+            dependency.extra[ordinal]--;
+        } else {
+            dependency.referenced &= ~bit;
             this.dependencyDirty = true;
         }
     }
@@ -732,6 +749,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler) {
         synchronized (this.dependencyRefCnts) {
             if (!dependencyDirty) return;
+            this.lastEntries = null;
             final ItemStatus<K, V, Ctx>[] allStatuses = this.unloadedStatus.getAllStatuses();
             boolean held = false;
             for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, Dependency<K, V, Ctx, UserData>>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {
@@ -739,19 +757,16 @@ public class ItemHolder<K, V, Ctx, UserData> {
                 final Dependency<K, V, Ctx, UserData> dependency = entry.getValue();
 
                 // The highest status still referenced needs its own ticket before the one above it goes.
-                int top = dependency.refCnt.length - 1;
-                while (top >= 0 && dependency.refCnt[top] == 0) top--;
-                if (top >= 0 && (dependency.placed & 1L << top) == 0) {
-                    this.placeTicket(scheduler, dependency, entry.getKey(), allStatuses[top], null);
+                final long top = Long.highestOneBit(dependency.referenced);
+                if ((top & ~dependency.placed) != 0) {
+                    this.placeTicket(scheduler, dependency, entry.getKey(), allStatuses[Long.numberOfTrailingZeros(top)], null);
                 }
 
-                for (long bits = dependency.placed; bits != 0; bits &= bits - 1) {
+                for (long bits = dependency.placed & ~dependency.referenced; bits != 0; bits &= bits - 1) {
                     final int ordinal = Long.numberOfTrailingZeros(bits);
-                    if (dependency.refCnt[ordinal] == 0) {
-                        dependency.placed &= ~(1L << ordinal);
-                        dependency.unawaited &= ~(1L << ordinal);
-                        dependency.holder.removeDependent(scheduler, allStatuses[ordinal], this.key);
-                    }
+                    dependency.placed &= ~(1L << ordinal);
+                    dependency.unawaited &= ~(1L << ordinal);
+                    dependency.holder.removeDependent(scheduler, allStatuses[ordinal], this.key);
                 }
                 held |= dependency.placed != 0;
             }
@@ -794,13 +809,12 @@ public class ItemHolder<K, V, Ctx, UserData> {
      * What this holder holds on one other item. Guarded by dependencyRefCnts.
      */
     private static final class Dependency<K, V, Ctx, UserData> {
-        private final byte[] refCnt; // per status, the number of own upgrades that need it
+        // Most neighbours are needed by only one upgrade at a time. Keep the first reference
+        // in a bit mask and count only additional references in the optional array.
+        private long referenced;
+        private int[] extra;
         private long placed; // bit per status ordinal: we have a ticket on the holder at that status
         private long unawaited; // bits of placed tickets that may be pending without any upgrade waiting for them
         private ItemHolder<K, V, Ctx, UserData> holder; // valid while placed != 0
-
-        private Dependency(int statuses) {
-            this.refCnt = new byte[statuses];
-        }
     }
 }

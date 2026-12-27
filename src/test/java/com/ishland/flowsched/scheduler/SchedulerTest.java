@@ -209,6 +209,68 @@ public class SchedulerTest {
     }
 
     @Test
+    public void testSharedTopDependencyKeepsCoveredStatusUntilLastRelease() {
+        final Step[] steps = new Step[64];
+        for (int i = 0; i < steps.length; i++) {
+            steps[i] = new Step(steps, i, (all, status, key, reached) -> dependencies());
+        }
+        final QueuedScheduler scheduler = new QueuedScheduler(steps[0]);
+        final var owner = scheduler.addTicket(1, steps[1], null);
+        scheduler.drain();
+
+        final AtomicInteger ready = new AtomicInteger();
+        final var top = dependencies(0, steps[63]);
+        final var lower = dependencies(0, steps[32]);
+        owner.addDependencyTickets(scheduler, steps[1], top, countingTicket(1, ready));
+        scheduler.drain();
+        owner.addDependencyTickets(scheduler, steps[2], top, countingTicket(1, ready));
+        owner.addDependencyTickets(scheduler, steps[3], lower, countingTicket(1, ready));
+        Assertions.assertEquals(3, ready.get());
+
+        releaseAndSettle(scheduler, owner, steps[1], top);
+        Assertions.assertSame(steps[63], scheduler.getHolder(0).getStatus());
+        releaseAndSettle(scheduler, owner, steps[2], top);
+        Assertions.assertSame(steps[32], scheduler.getHolder(0).getStatus());
+        releaseAndSettle(scheduler, owner, steps[3], lower);
+        Assertions.assertNull(scheduler.getHolder(0));
+        scheduler.removeTicket(1, steps[1]);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    @Test
+    public void testEqualSizeDependencyRequestsFollowChangedKeysAndReloadedNeighbours() {
+        final QueuedScheduler scheduler = new QueuedScheduler();
+        final var owner = scheduler.addTicket(1, WaiterStatus.BASE, null);
+        scheduler.drain();
+
+        final AtomicInteger ready = new AtomicInteger();
+        final var left = dependencies(0, WaiterStatus.FULL);
+        final var right = dependencies(2, WaiterStatus.FULL);
+        owner.addDependencyTickets(scheduler, WaiterStatus.FULL, left, countingTicket(1, ready));
+        owner.addDependencyTickets(scheduler, WaiterStatus.READY, right, countingTicket(1, ready));
+        scheduler.drain();
+        final var oldRight = scheduler.getHolder(2);
+        Assertions.assertNotNull(oldRight);
+        Assertions.assertSame(oldRight, owner.getDependencyHolders(WaiterStatus.READY)[0]);
+        releaseAndSettle(scheduler, owner, WaiterStatus.READY, right);
+        Assertions.assertNull(scheduler.getHolder(2));
+        Assertions.assertSame(WaiterStatus.FULL, scheduler.getHolder(0).getStatus());
+
+        owner.addDependencyTickets(scheduler, WaiterStatus.READY, right, countingTicket(1, ready));
+        scheduler.drain();
+        Assertions.assertEquals(3, ready.get());
+        Assertions.assertSame(WaiterStatus.FULL, scheduler.getHolder(2).getStatus());
+        Assertions.assertNotSame(oldRight, owner.getDependencyHolders(WaiterStatus.READY)[0]);
+
+        releaseAndSettle(scheduler, owner, WaiterStatus.FULL, left);
+        releaseAndSettle(scheduler, owner, WaiterStatus.READY, right);
+        scheduler.removeTicket(1, WaiterStatus.BASE);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    @Test
     public void testWithdrawnDependencyTicketsAreNotRetained() {
         final QueuedScheduler scheduler = new QueuedScheduler();
         final var neighbour = scheduler.addTicket(0, WaiterStatus.BASE, null);
@@ -550,7 +612,7 @@ public class SchedulerTest {
     }
 
     private static void releaseAndSettle(QueuedScheduler scheduler, ItemHolder<Integer, Void, Integer, Void> dependent,
-                                         WaiterStatus status, KeyStatusPair<Integer, Void, Integer>[] dependencies) {
+                                         ItemStatus<Integer, Void, Integer> status, KeyStatusPair<Integer, Void, Integer>[] dependencies) {
         dependent.removeDependencyTickets(status, dependencies);
         dependent.scheduleFlushDependencyCache(scheduler);
         scheduler.drain();
