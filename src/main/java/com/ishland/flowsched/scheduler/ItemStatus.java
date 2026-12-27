@@ -57,6 +57,14 @@ public interface ItemStatus<K, V, Ctx> {
      */
     KeyStatusPair<K, V, Ctx>[] getDependencies(ItemHolder<K, V, Ctx, ?> holder);
 
+    /**
+     * Whether each key occurs at most once in a request from this status. This lets an initial request
+     * hold tickets as a single batch rather than building an index for subsequent references up front.
+     */
+    default boolean hasUniqueDependencyKeys() {
+        return false;
+    }
+
     default KeyStatusPair<K, V, Ctx>[] getDependenciesToRemove(ItemHolder<K, V, Ctx, ?> holder) {
         final KeyStatusPair<K, V, Ctx>[] curDep = holder.getDependencies(this);
         final KeyStatusPair<K, V, Ctx>[] newDep = this.getDependencies(holder);

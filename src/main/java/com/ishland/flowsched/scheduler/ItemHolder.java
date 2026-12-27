@@ -69,6 +69,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private final DependencyMap<K, Dependency<K, V, Ctx, UserData>> dependencyRefCnts = new DependencyMap<>();
     private boolean dependencyDirty = false;
     private Object pinnedDependencyView;
+    private DependencyBatch batch;
     private Dependency<K, V, Ctx, UserData>[] lastEntries;
     private final Object2ReferenceFunction<K, Dependency<K, V, Ctx, UserData>> dependencyCreate =
             k -> new Dependency<>();
@@ -582,12 +583,75 @@ public class ItemHolder<K, V, Ctx, UserData> {
         setFlag(FLAG_REMOVED);
     }
 
+    // Protected by dependencyRefCnts. Only the first request on an empty cache can borrow this path.
+    // After a successful upgrade releases the batch, its tickets are already satisfied: overlapping
+    // requests can count their own tickets without ever installing a second waiter at the same status.
+    // Cancellation of an unfinished wait queues a flush before the next upgrade can start.
+    private final class DependencyBatch {
+        private ItemStatus<K, V, Ctx> owner;
+        private final KeyStatusPair<K, V, Ctx>[] pairs;
+        private final ItemHolder<K, V, Ctx, UserData>[] holders;
+        private int acquired;
+
+        @SuppressWarnings("unchecked")
+        private DependencyBatch(ItemStatus<K, V, Ctx> owner, KeyStatusPair<K, V, Ctx>[] pairs) {
+            this.owner = owner;
+            this.pairs = pairs;
+            this.holders = new ItemHolder[pairs.length];
+        }
+
+        private void acquire(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, ItemTicket ticket) {
+            int satisfied = 0;
+            for (; acquired < pairs.length; acquired++) {
+                final var pair = pairs[acquired];
+                Assertions.assertTrue(!pair.key().equals(key));
+                Assertions.assertTrue(pair.status() != unloadedStatus, "Cannot add ticket to unloaded status");
+                ItemHolder<K, V, Ctx, UserData> target;
+                Dependent result;
+                do {
+                    target = scheduler.getOrCreateHolder(pair.key());
+                    result = target.addDependent(scheduler, pair.status(), ticket);
+                } while (result == Dependent.RELEASED);
+                holders[acquired] = target;
+                if (result == Dependent.REACHED) satisfied++;
+            }
+            if (satisfied != 0) ticket.consumeCallbacks(satisfied);
+        }
+
+        private void flush(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler) {
+            for (int i = 0; i < acquired; i++) {
+                holders[i].removeDependent(scheduler, pairs[i].status(), key);
+            }
+        }
+    }
+
+    // Changing the reference set of a still-live batch needs the normal, per-key accounting.
+    private void indexActiveBatch() {
+        if (batch == null || batch.owner == null) return;
+        this.dependencyRefCnts.presize(batch.acquired);
+        for (int i = 0; i < batch.acquired; i++) {
+            final var pair = batch.pairs[i];
+            final var entry = new Dependency<K, V, Ctx, UserData>();
+            entry.referenced = entry.placed = 1L << pair.status().ordinal();
+            entry.holder = batch.holders[i];
+            this.dependencyRefCnts.put(pair.key(), entry);
+        }
+        batch = null;
+    }
+
     /**
      * Adds the dependencies of an upgrade to {@code status}. The ticket is consumed once per dependency.
      */
     void addDependencyTickets(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, ItemStatus<K, V, Ctx> status,
                               KeyStatusPair<K, V, Ctx>[] dependencies, ItemTicket ticket) {
         synchronized (this.dependencyRefCnts) {
+            if (dependencies.length > 1 && this.batch == null && this.dependencyRefCnts.isEmpty()
+                    && status.hasUniqueDependencyKeys()) {
+                this.batch = new DependencyBatch(status, dependencies);
+                this.batch.acquire(scheduler, ticket);
+                return;
+            }
+            indexActiveBatch();
             this.dependencyRefCnts.presize(dependencies.length);
             final Dependency<K, V, Ctx, UserData>[] entries = new Dependency[dependencies.length];
             this.requestedEntries[status.ordinal()] = entries;
@@ -611,6 +675,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     void addDependencyTicket(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler, K key, ItemStatus<K, V, Ctx> status, ItemTicket ticket) {
         synchronized (this.dependencyRefCnts) {
+            indexActiveBatch();
             final var dependency = this.dependencyRefCnts.computeIfAbsent(key, this.dependencyCreate);
             if (this.addReference(scheduler, dependency, key, status, ticket)) {
                 // No upgrade waits for this ticket, so the next one asking for the same still has to.
@@ -677,6 +742,11 @@ public class ItemHolder<K, V, Ctx, UserData> {
      */
     void removeDependencyTickets(ItemStatus<K, V, Ctx> status, KeyStatusPair<K, V, Ctx>[] dependencies) {
         synchronized (this.dependencyRefCnts) {
+            if (this.batch != null && this.batch.owner == status) {
+                this.batch.owner = null;
+                this.dependencyDirty = true;
+                return;
+            }
             final Dependency<K, V, Ctx, UserData>[] entries = this.requestedEntries[status.ordinal()];
             this.requestedEntries[status.ordinal()] = null;
             for (int i = 0; i < dependencies.length; i++) {
@@ -707,6 +777,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
      */
     void forgetDependencyEntries(ItemStatus<K, V, Ctx> status) {
         synchronized (this.dependencyRefCnts) {
+            indexActiveBatch();
             this.requestedEntries[status.ordinal()] = null;
         }
     }
@@ -718,6 +789,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     @SuppressWarnings("unchecked")
     public ItemHolder<K, V, Ctx, UserData>[] getDependencyHolders(ItemStatus<K, V, Ctx> status) {
         synchronized (this.dependencyRefCnts) {
+            if (this.batch != null && this.batch.owner == status) return this.batch.holders.clone();
             final Dependency<K, V, Ctx, UserData>[] entries = this.requestedEntries[status.ordinal()];
             if (entries == null) return null;
             final ItemHolder<K, V, Ctx, UserData>[] holders = new ItemHolder[entries.length];
@@ -754,6 +826,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
 
     public boolean holdsDependency() {
         synchronized (this.dependencyRefCnts) {
+            if (this.batch != null && this.batch.acquired != 0) return true;
             for (Dependency<K, V, Ctx, UserData> dependency : this.dependencyRefCnts.values()) {
                 if (dependency.placed != 0) return true;
             }
@@ -770,6 +843,10 @@ public class ItemHolder<K, V, Ctx, UserData> {
             if (!dependencyDirty) return;
             this.pinnedDependencyView = null;
             this.lastEntries = null;
+            if (this.batch != null && this.batch.owner == null) {
+                this.batch.flush(scheduler);
+                this.batch = null;
+            }
             final ItemStatus<K, V, Ctx>[] allStatuses = this.unloadedStatus.getAllStatuses();
             boolean held = false;
             for (ObjectBidirectionalIterator<Object2ReferenceMap.Entry<K, Dependency<K, V, Ctx, UserData>>> iterator = this.dependencyRefCnts.object2ReferenceEntrySet().fastIterator(); iterator.hasNext(); ) {

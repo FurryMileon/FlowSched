@@ -381,6 +381,61 @@ public class SchedulerTest {
     }
 
     @Test
+    public void testBatchRetainsOnlyChangedDependenciesUntilDowngrade() {
+        final Step[] steps = Step.create((all, status, key, reached) -> {
+            if (key != 1 || status != 1) return dependencies();
+            return new KeyStatusPair[]{new KeyStatusPair<>(2, all[1]), new KeyStatusPair<>(reached < 1 ? 3 : 4, all[1])};
+        });
+        final QueuedScheduler scheduler = new QueuedScheduler(steps[0]);
+        final var owner = scheduler.addTicket(1, steps[1], null);
+        scheduler.drain();
+        Assertions.assertSame(steps[1], owner.getStatus());
+        Assertions.assertNull(scheduler.getHolder(3));
+        Assertions.assertSame(steps[1], scheduler.getHolder(2).getStatus());
+        Assertions.assertSame(steps[1], scheduler.getHolder(4).getStatus());
+        scheduler.removeTicket(1, steps[1]);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    @Test
+    public void testBatchMayBeReleasedBeforeLastWaiterFires() {
+        final CompletableSubject gate = CompletableSubject.create();
+        final Step[] steps = Step.create(new Rules() {
+            @Override
+            public KeyStatusPair<Integer, Void, Integer>[] dependencies(Step[] all, int status, int key, int reached) {
+                if (key != 1 || status != 2 || reached >= 2) return SchedulerTest.dependencies();
+                return new KeyStatusPair[]{new KeyStatusPair<>(2, all[1]), new KeyStatusPair<>(3, all[1])};
+            }
+
+            @Override
+            public Completable upgrade(int status, int key) {
+                return key == 3 ? gate : Completable.complete();
+            }
+        });
+        final QueuedScheduler scheduler = new QueuedScheduler(steps[0]);
+        final var owner = scheduler.addTicket(1, steps[1], null);
+        final AtomicInteger fired = new AtomicInteger();
+        scheduler.addTicket(1, steps[2], fired::incrementAndGet);
+        scheduler.drain();
+        Assertions.assertSame(steps[1], owner.getStatus());
+        scheduler.removeTicket(1, steps[2]);
+        scheduler.drain();
+        Assertions.assertNull(scheduler.getHolder(2));
+        scheduler.addTicket(1, steps[2], fired::incrementAndGet);
+        scheduler.drain();
+        Assertions.assertEquals(0, fired.get());
+        gate.onComplete();
+        scheduler.drain();
+        Assertions.assertEquals(1, fired.get());
+        Assertions.assertSame(steps[2], owner.getStatus());
+        scheduler.removeTicket(1, steps[2]);
+        scheduler.removeTicket(1, steps[1]);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    @Test
     public void testFailureWhileAddingDependenciesBreaksTheItemAndReleasesThem() {
         final Step[] steps = Step.create((all, status, key, reached) -> key == 1 && status == 2
                 ? new KeyStatusPair[]{new KeyStatusPair<>(2, all[1]), new KeyStatusPair<>(0, all[1])}
@@ -887,6 +942,11 @@ public class SchedulerTest {
         @Override
         public KeyStatusPair<Integer, Void, Integer>[] getDependencies(ItemHolder<Integer, Void, Integer, ?> holder) {
             return rules.dependencies(all, ordinal, holder.getKey(), holder.getStatus().ordinal());
+        }
+
+        @Override
+        public boolean hasUniqueDependencyKeys() {
+            return true;
         }
     }
 
