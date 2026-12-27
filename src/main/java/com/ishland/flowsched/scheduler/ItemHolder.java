@@ -68,6 +68,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private final Scheduler criticalSectionScheduler;
     private final DependencyMap<K, Dependency<K, V, Ctx, UserData>> dependencyRefCnts = new DependencyMap<>();
     private boolean dependencyDirty = false;
+    private Object pinnedDependencyView;
     private Dependency<K, V, Ctx, UserData>[] lastEntries;
     private final Object2ReferenceFunction<K, Dependency<K, V, Ctx, UserData>> dependencyCreate =
             k -> new Dependency<>();
@@ -727,6 +728,24 @@ public class ItemHolder<K, V, Ctx, UserData> {
         }
     }
 
+    /**
+     * A view of dependencies already reached in an upgrade, usable only during subsequent upgrades of this
+     * holder. Releasing a reference does not remove its ticket until the next flush. A queued flush holds a
+     * busy reference, so a new upgrade cannot start across it. Cancelling a wait also flushes before retry.
+     */
+    public Object getPinnedDependencyView() {
+        synchronized (this.dependencyRefCnts) {
+            return this.pinnedDependencyView;
+        }
+    }
+
+    /** Called by an upgrade once its dependency tickets have all fired. */
+    public void setPinnedDependencyView(Object view) {
+        synchronized (this.dependencyRefCnts) {
+            this.pinnedDependencyView = view;
+        }
+    }
+
     public boolean isDependencyDirty() {
         synchronized (this.dependencyRefCnts) {
             return this.dependencyDirty;
@@ -749,6 +768,7 @@ public class ItemHolder<K, V, Ctx, UserData> {
     private void flushDependencyCache0(StatusAdvancingScheduler<K, V, Ctx, UserData> scheduler) {
         synchronized (this.dependencyRefCnts) {
             if (!dependencyDirty) return;
+            this.pinnedDependencyView = null;
             this.lastEntries = null;
             final ItemStatus<K, V, Ctx>[] allStatuses = this.unloadedStatus.getAllStatuses();
             boolean held = false;

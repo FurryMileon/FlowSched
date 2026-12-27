@@ -271,6 +271,29 @@ public class SchedulerTest {
     }
 
     @Test
+    public void testDependencyViewExpiresBeforeNeighbourCanUnload() {
+        final QueuedScheduler scheduler = new QueuedScheduler();
+        final var owner = scheduler.addTicket(1, WaiterStatus.BASE, null);
+        scheduler.drain();
+        final var deps = dependencies(0, WaiterStatus.BASE);
+        owner.addDependencyTickets(scheduler, WaiterStatus.FULL, deps, new ItemTicket(
+                ItemTicket.TicketType.DEPENDENCY, 1, () -> owner.setPinnedDependencyView(scheduler.getHolder(0))));
+        scheduler.drain();
+        final var neighbour = scheduler.getHolder(0);
+        Assertions.assertNotNull(neighbour);
+        owner.removeDependencyTickets(WaiterStatus.FULL, deps);
+        // An intervening upgrade can still use the pinned neighbour without another request.
+        Assertions.assertSame(neighbour, owner.getPinnedDependencyView());
+        owner.scheduleFlushDependencyCache(scheduler);
+        scheduler.drain();
+        Assertions.assertNull(scheduler.getHolder(0));
+        Assertions.assertNull(owner.getPinnedDependencyView());
+        scheduler.removeTicket(1, WaiterStatus.BASE);
+        scheduler.drain();
+        Assertions.assertEquals(0, scheduler.itemCount());
+    }
+
+    @Test
     public void testWithdrawnDependencyTicketsAreNotRetained() {
         final QueuedScheduler scheduler = new QueuedScheduler();
         final var neighbour = scheduler.addTicket(0, WaiterStatus.BASE, null);
